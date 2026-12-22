@@ -248,7 +248,8 @@
           "no_sensor": "No sensor data",
           "blocked": "No power",
           "manual_off": "Turned off manually",
-          "queued": "Waiting for its turn"
+          "queued": "Waiting for its turn",
+          "no_heater": "Heater unavailable"
         }
       },
       "zone_target": {
