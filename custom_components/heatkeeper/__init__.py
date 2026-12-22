@@ -21,8 +21,16 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
-from .const import CARD_URL, DOMAIN, STORAGE_VERSION, VERSION
-from .controller import HeatKeeperController
+from .const import (
+    CARD_URL,
+    CONF_ZONE_HEATER,
+    CONF_ZONE_ID,
+    CONF_ZONES,
+    DOMAIN,
+    STORAGE_VERSION,
+    VERSION,
+)
+from .controller import HeatKeeperController, async_turn_off_heater
 from .entity import main_device_info
 
 PLATFORMS: list[Platform] = [
@@ -39,6 +47,8 @@ type HeatKeeperConfigEntry = ConfigEntry[HeatKeeperController]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 _LOGGER = logging.getLogger(__name__)
+# Heaters left on at unload, needed if the entry is being removed.
+LEFT_ON = f"{DOMAIN}_left_on"
 CARD_FILE = Path(__file__).parent / "frontend" / "heatkeeper-room-card.js"
 
 
@@ -121,6 +131,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HeatKeeperConfigEntry) -
     _remove_stale_entities(hass, entry, controller)
     controller.async_start()
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    hass.data.get(LEFT_ON, {}).pop(entry.entry_id, None)
     return True
 
 
@@ -128,17 +139,37 @@ async def async_unload_entry(hass: HomeAssistant, entry: HeatKeeperConfigEntry) 
     """Unload a config entry."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
-        await entry.runtime_data.async_stop()
+        controller = entry.runtime_data
+        await controller.async_halt()
+        # A reload keeps heating; disabling must not leave heaters on.
+        if entry.disabled_by:
+            await controller.async_release(list(controller.zones.values()))
+        else:
+            # Removal looks like a reload here: remember for async_remove_entry.
+            hass.data.setdefault(LEFT_ON, {})[entry.entry_id] = (
+                controller.controlled_heaters()
+            )
+        await controller.async_stop()
     return unloaded
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Delete stored settings when the integration is removed."""
+    """Switch our heaters off and delete stored settings."""
+    for heater in hass.data.get(LEFT_ON, {}).pop(entry.entry_id, []):
+        await async_turn_off_heater(hass, heater)
     await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_remove()
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload after zones or source entities were changed."""
+    controller = entry.runtime_data
+    heaters = {
+        z[CONF_ZONE_ID]: z[CONF_ZONE_HEATER] for z in entry.options.get(CONF_ZONES, [])
+    }
+    # Nobody would switch off a heater that no room uses any more.
+    if lost := [z for z in controller.zones.values() if heaters.get(z.id) != z.heater]:
+        await controller.async_halt()
+        await controller.async_release(lost)
     await hass.config_entries.async_reload(entry.entry_id)
 
 

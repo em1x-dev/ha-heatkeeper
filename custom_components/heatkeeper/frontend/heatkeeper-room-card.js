@@ -61,6 +61,7 @@ const STATUS_STYLE = {
   queued: { color: "var(--warning-color, #ffa600)", icon: "mdi:timer-sand" },
   blocked: { color: "var(--error-color, #db4437)", icon: "mdi:power-plug-off" },
   no_sensor: { color: "var(--error-color, #db4437)", icon: "mdi:thermometer-off" },
+  no_heater: { color: "var(--error-color, #db4437)", icon: "mdi:power-plug-off-outline" },
   disabled: { color: "var(--disabled-color, #bdbdbd)", icon: "mdi:radiator-off" },
   manual_off: { color: "var(--warning-color, #ffa600)", icon: "mdi:radiator-off" },
   off: { color: "var(--disabled-color, #bdbdbd)", icon: "mdi:radiator-off" },

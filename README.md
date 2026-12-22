@@ -21,7 +21,7 @@ Each room has one plug and one temperature sensor. The integration handles a two
 | Field | Purpose |
 |---|---|
 | Tariff entity | Current tariff zone, e.g. `select.daily_energy` with states `peak`/`offpeak`. List the "cheap" states comma separated (default `on, offpeak`). If empty, the cheap zone comes from the "Cheap tariff: start/end" times. |
-| Grid presence entity | Any entity that is on while there is power (a sensor, a plug, …). `unavailable` also counts as "no power". |
+| Grid presence entity | Any entity that is on while there is power (a sensor, a plug, …). `unavailable` for 30 s or longer also counts as "no power". |
 
 **Rooms.** For every room set a name, a heater plug, a temperature sensor, an optional humidity sensor and
 the **"Room has an owner"** checkbox. A room with an owner gets its own presence switch. A room without an owner
@@ -31,7 +31,7 @@ the **"Room has an owner"** checkbox. A room with an owner gets its own presence
 
 | Mode | Behaviour |
 |---|---|
-| **Off** | Switching to this mode turns all heaters off; after that they are left alone. One-shot heat still works. |
+| **Off** | Switching to this mode turns all heaters off (retrying until each plug reports off); after that they are left alone. One-shot heat still works. |
 | **Maintain temperature** | Heating turns on at `t ≤ target − delta` and off at `t ≥ target + delta`. |
 | **Two-zone tariff** | Cheap zone: *night target*. Shortly before the cheap zone ends: *pre-morning boost*. Expensive zone: day target *home* or *away* depending on presence. With **Day heating** off, a room is heated only at night. |
 | **Tariff + outages** | Same, plus power-outage protection (see below). |
@@ -98,6 +98,8 @@ HeatKeeper leaves it off and the room status becomes **Turned off manually**, ho
   switch is toggled, one-shot heat is started or a power outage is detected.
 - A running one-shot heat is cancelled.
 - This survives Home Assistant restarts.
+- With a grid entity configured, a plug switching off during a power cut or within 2 minutes after power
+  returns is not treated as manual.
 - A heater that is already off cannot be "held" this way: use "Control enabled" to keep a room from starting.
 - HeatKeeper still turns off a heater that is on above the target.
 - Without a grid entity, a plug that lost power and came back reporting a plain `off`
@@ -208,4 +210,9 @@ automation:
 ## Safety
 
 - If a temperature sensor is unavailable, the room heater is switched off: HeatKeeper never heats blind.
-- No commands are sent to an unavailable plug.
+- No commands are sent to an unavailable plug: the room shows **Heater unavailable** and takes no
+  heater limit slot.
+- A plug that keeps ignoring the on command goes last in the start queue and gives up its limit slot.
+- After a Home Assistant restart, until the grid state is known, running heaters stay on and none is started.
+- Removing a room, changing its plug, or disabling or removing the integration switches off the heaters
+  HeatKeeper was heating.

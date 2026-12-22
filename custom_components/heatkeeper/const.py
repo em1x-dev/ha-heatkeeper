@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "heatkeeper"
-VERSION: Final = "0.2.4"
+VERSION: Final = "0.2.5"
 STORAGE_VERSION: Final = 1
 
 # Config entry options: external entities the controller reads.
@@ -67,6 +67,7 @@ ZONE_NO_SENSOR: Final = "no_sensor"
 ZONE_BLOCKED: Final = "blocked"
 ZONE_MANUAL_OFF: Final = "manual_off"
 ZONE_QUEUED: Final = "queued"
+ZONE_NO_HEATER: Final = "no_heater"
 ZONE_STATUSES: Final = [
     ZONE_HEATING,
     ZONE_IDLE,
@@ -79,6 +80,7 @@ ZONE_STATUSES: Final = [
     ZONE_BLOCKED,
     ZONE_MANUAL_OFF,
     ZONE_QUEUED,
+    ZONE_NO_HEATER,
 ]
 
 # One-shot heat state of a zone.
@@ -169,6 +171,14 @@ DEFAULT_ZONE_SETTINGS: Final[dict] = {
 EVAL_INTERVAL_SECONDS: Final = 30
 # Minimum time before re-sending the same command to a heater that ignored it.
 COMMAND_RETRY_SECONDS: Final = 60
+# An "off" report within this time after our command is the answer to it.
+OFF_CONFIRM_SECONDS: Final = COMMAND_RETRY_SECONDS + 30
+# After this many ignored "on" commands a room gives way under the heater limit.
+FAILED_STARTS_LIMIT: Final = 3
+# How long the grid sensor must stay unavailable to count as an outage.
+GRID_LOST_SECONDS: Final = 30
+# After power returns plugs may still report "off": not a manual action.
+GRID_SETTLE_SECONDS: Final = 120
 # Grace period after HA start during which an unavailable grid sensor is
 # treated as "unknown" instead of "power outage".
 STARTUP_GRACE_SECONDS: Final = 90

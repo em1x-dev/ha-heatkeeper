@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -62,9 +63,13 @@ from .const import (
     DEFAULT_ZONE_SETTINGS,
     DOMAIN,
     EVAL_INTERVAL_SECONDS,
+    FAILED_STARTS_LIMIT,
+    GRID_LOST_SECONDS,
+    GRID_SETTLE_SECONDS,
     MODE_MAINTAIN,
     MODE_OFF,
     MODE_TARIFF_OUTAGE,
+    OFF_CONFIRM_SECONDS,
     PHASE_NORMAL,
     PHASE_OUTAGE,
     PHASE_PAUSED,
@@ -114,6 +119,7 @@ from .const import (
     ZONE_HEATING,
     ZONE_IDLE,
     ZONE_MANUAL_OFF,
+    ZONE_NO_HEATER,
     ZONE_NO_SENSOR,
     ZONE_OFF,
     ZONE_QUEUED,
@@ -151,6 +157,19 @@ def in_window(now: time, start: time, end: time) -> bool:
     return now >= start or now < end
 
 
+async def async_turn_off_heater(hass: HomeAssistant, heater: str) -> None:
+    """Send "off" to a heater plug HeatKeeper is about to lose."""
+    try:
+        await hass.services.async_call(
+            split_entity_id(heater)[0],
+            SERVICE_TURN_OFF,
+            {ATTR_ENTITY_ID: heater},
+            blocking=False,
+        )
+    except Exception:  # noqa: BLE001 - must not break the reload or removal
+        _LOGGER.exception("Failed to switch off heater %s", heater)
+
+
 @dataclass
 class Zone:
     """Static config plus runtime state of one heating zone."""
@@ -165,7 +184,8 @@ class Zone:
     boost: str | None = None
     recovering: bool = False
     start_after: datetime | None = None
-    force_off_once: bool = False
+    # Switch off and keep trying until the plug is seen off.
+    force_off: bool = False
     # The heater was switched off from outside while heating: do not turn it
     # back on until someone else does.
     held_off: bool = False
@@ -173,6 +193,10 @@ class Zone:
     status: str = ZONE_IDLE
     current_temperature: float | None = None
     last_command: tuple[bool, datetime] | None = field(default=None, repr=False)
+    # When "off" was last sent; cleared once the plug reports it.
+    off_sent_at: datetime | None = field(default=None, repr=False)
+    # "On" commands sent since the plug was last seen on.
+    on_attempts: int = field(default=0, repr=False)
     # When the heater was last seen switching on (for the heater limit).
     on_since: datetime | None = field(default=None, repr=False)
     # Entity ids of this zone's entities, keyed by entity key (for the card).
@@ -229,6 +253,10 @@ class HeatKeeperController:
         self.grid_ok: bool | None = None if self.grid_entity else True
         self.cheap: bool = False
         self.restored_at: datetime | None = None
+        # Since when the grid sensor has been unavailable / power came back.
+        self._grid_lost_at: datetime | None = None
+        self._grid_back_at: datetime | None = None
+        self._grid_wakeup: CALLBACK_TYPE | None = None
 
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
@@ -274,6 +302,13 @@ class HeatKeeperController:
         for zid in data.get("held_off") or []:
             if zid in self.zones:
                 self.zones[zid].held_off = True
+        # Keyed by heater: a command belongs to the plug, not to the room.
+        force_off = data.get("force_off") or []
+        off_sent = data.get("off_sent") or {}
+        for zone in self.zones.values():
+            zone.force_off = zone.heater in force_off
+            if sent := off_sent.get(zone.heater):
+                zone.off_sent_at = dt_util.parse_datetime(sent)
         if self.grid_entity:
             self.phase = data.get("phase", PHASE_NORMAL)
             if restored := data.get("restored_at"):
@@ -321,9 +356,34 @@ class HeatKeeperController:
         )
         self._unsubs.append(async_at_started(self.hass, _started))
 
+    async def async_halt(self) -> None:
+        """Stop controlling: no commands are sent after this returns."""
+        self._stopped = True
+        async with self._lock:  # let a running evaluation finish
+            pass
+
+    def controlled_heaters(self, zones: list[Zone] | None = None) -> list[str]:
+        """Heaters that are on, or may still be, because of HeatKeeper."""
+        now = dt_util.utcnow()
+        return [
+            z.heater
+            for z in (self.zones.values() if zones is None else zones)
+            if z.status in (ZONE_HEATING, ZONE_BOOST)
+            or z.force_off
+            or (self._heater_on(z) and self._off_unconfirmed(z, now))
+        ]
+
+    async def async_release(self, zones: list[Zone]) -> None:
+        """Switch off what HeatKeeper heats in rooms it is about to lose."""
+        heaters = self.controlled_heaters(zones)
+        for zone in zones:
+            if zone.heater in heaters:
+                zone.off_sent_at = dt_util.utcnow()
+                await async_turn_off_heater(self.hass, zone.heater)
+
     async def async_stop(self) -> None:
         """Stop all listeners and flush settings."""
-        self._stopped = True
+        await self.async_halt()
         for unsub in self._unsubs + self._wakeups:
             unsub()
         self._unsubs.clear()
@@ -331,6 +391,7 @@ class HeatKeeperController:
         if self._start_wakeup:
             self._start_wakeup()
             self._start_wakeup = None
+        self._cancel_grid_wakeup()
         # Flush pending changes so a reload does not lose them.
         await self._store.async_save(self._data_to_save())
 
@@ -340,6 +401,12 @@ class HeatKeeperController:
             "zones": self.zone_settings,
             "boost": {z.id: z.boost for z in self.zones.values() if z.boost},
             "held_off": [z.id for z in self.zones.values() if z.held_off],
+            "force_off": [z.heater for z in self.zones.values() if z.force_off],
+            "off_sent": {
+                z.heater: z.off_sent_at.isoformat()
+                for z in self.zones.values()
+                if z.off_sent_at
+            },
             "phase": self.phase,
             "restored_at": self.restored_at.isoformat() if self.restored_at else None,
         }
@@ -380,9 +447,15 @@ class HeatKeeperController:
         if key == Z_ENABLED:
             zone = self.zones[zone_id]
             zone.held_off = False
-            if not value:
-                zone.force_off_once = True
+            if value:
+                # In mode off a pending "off" still has to reach the plug.
+                if self.settings[S_MODE] != MODE_OFF:
+                    zone.force_off = False
+            else:
+                zone.force_off = True
                 zone.boost = None
+                zone.recovering = False
+                zone.start_after = None
         self._save()
         await self.async_evaluate()
 
@@ -405,7 +478,7 @@ class HeatKeeperController:
         for zone in self._select_zones(zone_id):
             if zone.boost:
                 zone.boost = None
-                zone.force_off_once = True
+                zone.force_off = True
         self._save()
         await self.async_evaluate()
 
@@ -460,28 +533,55 @@ class HeatKeeperController:
             zone.recovering = False
             zone.held_off = False
             if mode == MODE_OFF:
-                zone.force_off_once = True
+                zone.force_off = True
+            elif self.zone_settings[zone.id][Z_ENABLED]:
+                zone.force_off = False
 
     @callback
     def _track_external_off(self, zone: Zone, event: Event) -> None:
         """Respect a heater switched off from outside while it was heating.
 
-        Our own off commands never match: the zone status has already left
-        heating/boost by the time they are sent. Going through unavailable
-        (the plug lost power) does not match either.
+        Not matched: the answer to our own "off" (the status may already be
+        heating again by then), plugs reacting to a power cut, and going
+        through unavailable (the plug lost power).
         """
         old = event.data["old_state"]
         new = event.data["new_state"]
+        if new is None or new.state != STATE_OFF:
+            return
+        if old is not None and old.state == STATE_OFF:
+            return  # only attributes changed
+        now = dt_util.utcnow()
         if (
             old is not None
-            and new is not None
             and old.state == STATE_ON
-            and new.state == STATE_OFF
             and zone.status in (ZONE_HEATING, ZONE_BOOST)
+            and not self._off_unconfirmed(zone, now)
+            and not self._grid_unsettled(now)
         ):
             _LOGGER.debug("%s: heater switched off from outside", zone.name)
             zone.held_off = True
             self._save()
+        if zone.off_sent_at or zone.force_off:
+            zone.off_sent_at = None
+            zone.force_off = False
+            self._save()
+
+    def _off_unconfirmed(self, zone: Zone, now: datetime) -> bool:
+        """True while our "off" may still be on its way to the plug."""
+        return zone.off_sent_at is not None and now - zone.off_sent_at < timedelta(
+            seconds=OFF_CONFIRM_SECONDS
+        )
+
+    def _grid_unsettled(self, now: datetime) -> bool:
+        """True while plugs may switch off by themselves because of the grid."""
+        if not self.grid_entity:
+            return False
+        if self._grid_lost_at or self.phase in (PHASE_OUTAGE, PHASE_WAITING):
+            return True
+        return self._grid_back_at is not None and now - self._grid_back_at < timedelta(
+            seconds=GRID_SETTLE_SECONDS
+        )
 
     # ------------------------------------------------------------------
     # Reading external entities
@@ -499,9 +599,10 @@ class HeatKeeperController:
         if value in _BAD_STATES:
             return None
         try:
-            return float(value)
+            number = float(value)
         except (TypeError, ValueError):
             return None
+        return number if math.isfinite(number) else None
 
     def _in_startup_grace(self, now: datetime) -> bool:
         return self._started_at is None or now - self._started_at < timedelta(
@@ -513,11 +614,25 @@ class HeatKeeperController:
         if not self.grid_entity:
             return True
         value = self._state(self.grid_entity)
-        if value in _BAD_STATES:
-            # A grid-powered sensor going unavailable means an outage -
-            # unless HA just started and it has not connected yet.
-            return None if self._in_startup_grace(now) else False
-        return value.lower() in self.grid_on_states
+        if value not in _BAD_STATES:
+            on = value.lower() in self.grid_on_states
+            if self._grid_lost_at is not None:
+                # Even a short cut may make plugs report "off".
+                if on and self.grid_ok:
+                    self._grid_back_at = now
+                self._grid_lost_at = None
+                self._cancel_grid_wakeup()
+            return on
+        # A grid-powered sensor staying unavailable means an outage, a short
+        # gap does not; right after HA start it may not have connected yet.
+        if self._grid_lost_at is None:
+            self._grid_lost_at = now
+        lost_until = self._grid_lost_at + timedelta(seconds=GRID_LOST_SECONDS)
+        if now < lost_until:
+            if self._grid_wakeup is None:
+                self._schedule_grid_wakeup(lost_until)
+            return None
+        return None if self._in_startup_grace(now) else False
 
     def _power_available(self) -> bool:
         if not self.grid_entity:
@@ -562,6 +677,19 @@ class HeatKeeperController:
             self.async_request_evaluate()
 
         self._wakeups.append(async_track_point_in_time(self.hass, _wake, when))
+
+    def _schedule_grid_wakeup(self, when: datetime) -> None:
+        @callback
+        def _wake(now: datetime) -> None:
+            self._grid_wakeup = None
+            self.async_request_evaluate()
+
+        self._grid_wakeup = async_track_point_in_time(self.hass, _wake, when)
+
+    def _cancel_grid_wakeup(self) -> None:
+        if self._grid_wakeup:
+            self._grid_wakeup()
+            self._grid_wakeup = None
 
     def _stagger(self, now: datetime, zones: list[Zone]) -> None:
         """Give zones start times spaced by the stagger interval."""
@@ -612,6 +740,8 @@ class HeatKeeperController:
                 for zone in self.zones.values():
                     if zone.boost == BOOST_ACTIVE:
                         zone.boost = None
+                        # In mode off nothing else would switch it off.
+                        zone.force_off = True
                     zone.recovering = False
                     zone.start_after = None
                     # A plug that lost power may report plain "off": not a
@@ -624,6 +754,7 @@ class HeatKeeperController:
             _LOGGER.info("Power restored, waiting before heating")
             self.phase = PHASE_WAITING
             self.restored_at = now
+            self._grid_back_at = now
             self._save()
         if self.phase == PHASE_WAITING:
             restore_at = self.restore_at
@@ -639,8 +770,14 @@ class HeatKeeperController:
                     zone.boost = BOOST_ACTIVE
                 if zone.start_after is not None and now >= zone.start_after:
                     zone.start_after = None
+
+    def _finish_recovery(self) -> None:
+        """Leave the recovery phase once no room is still on its way."""
         if self.phase == PHASE_RECOVERY and all(
-            not z.recovering and z.start_after is None for z in self.zones.values()
+            z.start_after is None
+            # A room that cannot heat must not hold everyone in recovery.
+            and (not z.recovering or z.status in (ZONE_NO_SENSOR, ZONE_NO_HEATER))
+            for z in self.zones.values()
         ):
             self.phase = PHASE_NORMAL
             self._save()
@@ -651,6 +788,8 @@ class HeatKeeperController:
 
     async def async_evaluate(self) -> None:
         """Evaluate all zones; coalesces concurrent requests."""
+        if self._stopped:
+            return
         if self._lock.locked():
             self._pending = True
             return
@@ -709,18 +848,36 @@ class HeatKeeperController:
 
         if not zset[Z_ENABLED]:
             zone.status = ZONE_DISABLED
-            return False if zone.force_off_once else None
+            return False if zone.force_off else None
 
-        waiting_power = bool(self.grid_entity) and (
-            self.grid_ok is None or self.phase in (PHASE_OUTAGE, PHASE_WAITING)
+        waiting_power = bool(self.grid_entity) and self.phase in (
+            PHASE_OUTAGE,
+            PHASE_WAITING,
         )
-        staggered = zone.start_after is not None and now < zone.start_after
+        # Just restarted: keep what is running, but start nothing new.
+        unknown_grid = self.grid_ok is None and not waiting_power
+        staggered = (
+            not unknown_grid
+            and zone.start_after is not None
+            and now < zone.start_after
+        )
         if mode == MODE_TARIFF_OUTAGE and (waiting_power or staggered):
             zone.status = ZONE_SCHEDULED if zone.boost else ZONE_BLOCKED
             return False
 
+        if mode != MODE_OFF:
+            zone.force_off = False  # normal control takes over
+
+        heater_on = self._heater_on(zone)
+        if heater_on is None and (mode != MODE_OFF or zone.boost):
+            # Nothing to control: take no slot, keep a pending one-shot heat.
+            zone.status = (
+                ZONE_SCHEDULED if zone.boost == BOOST_QUEUED else ZONE_NO_HEATER
+            )
+            return None
+
         if zone.held_off:
-            if not self._heater_on(zone):
+            if not heater_on:
                 zone.status = ZONE_MANUAL_OFF
                 zone.recovering = False
                 if zone.boost:
@@ -732,32 +889,55 @@ class HeatKeeperController:
             self._save()
 
         if temp is None:
+            if mode == MODE_OFF and zone.boost != BOOST_ACTIVE:
+                zone.status = ZONE_OFF
+                return False if zone.force_off else None
             # Never heat blind.
             zone.status = ZONE_NO_SENSOR
             return False
 
         if zone.boost == BOOST_ACTIVE and not staggered:
+            zone.force_off = False
             zone.target = zset[T_BOOST]
             if temp < zone.target:
                 zone.status = ZONE_BOOST
-                return True
-            # Reached: switch off and hand control back to the normal logic.
-            zone.boost = None
-            self._save()
-            zone.status = ZONE_IDLE
-            return False
+                desired: bool | None = True
+            else:
+                # Reached: hand control back. Keep heating only if the mode
+                # really needs it, so the plug does not click off and on.
+                zone.boost = None
+                zone.force_off = mode == MODE_OFF
+                self._save()
+                desired = self._decide_mode(zone, temp, now, now_local, False)
+        else:
+            current = heater_on
+            if self._off_unconfirmed(zone, now):
+                current = False
+            elif self._command_pending(zone, True, now):
+                current = True
+            desired = self._decide_mode(zone, temp, now, now_local, current)
+            if zone.boost and not desired:
+                zone.status = ZONE_SCHEDULED
 
-        desired = self._decide_mode(zone, temp, now_local)
-        if zone.boost and not desired:
-            zone.status = ZONE_SCHEDULED
+        if mode == MODE_TARIFF_OUTAGE and unknown_grid and desired and not heater_on:
+            zone.status = ZONE_SCHEDULED if zone.boost else ZONE_BLOCKED
+            return False
         return desired
 
-    def _decide_mode(self, zone: Zone, temp: float, now_local: datetime) -> bool | None:
+    def _decide_mode(
+        self,
+        zone: Zone,
+        temp: float,
+        now: datetime,
+        now_local: datetime,
+        current: bool | None,
+    ) -> bool | None:
+        """Decision of the current mode; `current` is kept inside the band."""
         zset = self.zone_settings[zone.id]
         mode = self.settings[S_MODE]
         if mode == MODE_OFF:
             zone.status = ZONE_OFF
-            return False if zone.force_off_once else None
+            return False if zone.force_off else None
 
         if mode == MODE_TARIFF_OUTAGE and self.phase == PHASE_PAUSED:
             zone.status = ZONE_BLOCKED
@@ -781,7 +961,7 @@ class HeatKeeperController:
         elif temp >= target + delta:
             desired = False
         else:
-            desired = self._heater_on(zone)
+            desired = current
         zone.status = ZONE_HEATING if desired else ZONE_IDLE
         return desired
 
@@ -800,12 +980,20 @@ class HeatKeeperController:
         is_on = self._heater_on(zone)
         if is_on is None:
             return False
-        if is_on == desired:
+        # An "on" still on its way must be overridden even if the plug reads off.
+        cancel_on = not desired and self._command_pending(zone, True, now)
+        if is_on == desired and not cancel_on:
             zone.last_command = None
             return False
         if self._command_pending(zone, desired, now):
             return False
         zone.last_command = (desired, now)
+        if desired:
+            zone.off_sent_at = None
+            zone.on_attempts += 1
+        else:
+            zone.off_sent_at = now
+            self._save()
         domain = split_entity_id(zone.heater)[0]
         _LOGGER.debug("%s: turning heater %s", zone.name, "on" if desired else "off")
         await self.hass.services.async_call(
@@ -822,6 +1010,10 @@ class HeatKeeperController:
         except Exception:  # noqa: BLE001 - keep controlling other zones
             _LOGGER.exception("Failed to switch heater %s", zone.heater)
             return False
+
+    def _failed_starts(self, zone: Zone, now: datetime) -> int:
+        """Count the start commands the plug has ignored in a row."""
+        return max(zone.on_attempts - self._command_pending(zone, True, now), 0)
 
     def _limit_score(self, zone: Zone) -> float:
         """How much a room needs heat: degrees below target, owners first."""
@@ -845,7 +1037,7 @@ class HeatKeeperController:
         if len(wants) <= limit:
             return wants
 
-        def rank(zone: Zone) -> tuple[bool, float]:
+        def rank(zone: Zone) -> tuple[bool, bool, float]:
             running = bool(self._heater_on(zone)) or self._command_pending(
                 zone, True, now
             )
@@ -853,7 +1045,9 @@ class HeatKeeperController:
                 minutes=self.settings[S_LIMIT_MIN_RUN]
             )
             margin = self.settings[S_LIMIT_SWAP_MARGIN] if running else 0
-            return (locked, self._limit_score(zone) + margin)
+            # A plug that keeps ignoring "on" must not hold a slot others need.
+            works = self._failed_starts(zone, now) < FAILED_STARTS_LIMIT
+            return (works, locked, self._limit_score(zone) + margin)
 
         return sorted(wants, key=rank, reverse=True)[:limit]
 
@@ -892,14 +1086,22 @@ class HeatKeeperController:
         for zone in self.zones.values():
             if self._heater_on(zone):
                 zone.on_since = zone.on_since or now
+                zone.on_attempts = 0
             else:
                 zone.on_since = None
             desired = self._decide(zone, now, now_local)
             if desired:
                 wants.append(zone)
             else:
+                zone.on_attempts = 0
                 await self._safe_apply(zone, desired, now)
-            zone.force_off_once = False
+            if (
+                zone.force_off
+                and self._heater_on(zone) is False
+                and not self._off_unconfirmed(zone, now)
+            ):
+                zone.force_off = False
+                self._save()
 
         allowed = self._apply_limit(wants, now)
         starts: list[Zone] = []
@@ -914,8 +1116,12 @@ class HeatKeeperController:
 
         # Start heaters one by one, the coldest (relative to its target) first,
         # so many rooms switching on together do not hit the supply at once.
+        # Plugs that ignored "on" go last, or they would win every start.
         starts.sort(
-            key=lambda z: (z.target or 0) - (z.current_temperature or 0), reverse=True
+            key=lambda z: (
+                self._failed_starts(z, now),
+                (z.current_temperature or 0) - (z.target or 0),
+            )
         )
         for zone in starts:
             if not self._command_pending(zone, True, now) and not self._start_allowed(
@@ -927,6 +1133,6 @@ class HeatKeeperController:
                 self._note_start(now)
 
         # Recovery may have finished in this pass.
-        self._update_grid(now)
+        self._finish_recovery()
         self.status = self._global_status(now_local)
         async_dispatcher_send(self.hass, self.signal)

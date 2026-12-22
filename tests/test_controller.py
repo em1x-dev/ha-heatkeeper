@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
 from freezegun.api import FrozenDateTimeFactory
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -426,6 +428,7 @@ async def test_active_boost_cancelled_by_outage(hass, entry, calls, freezer) -> 
     await _tick(hass, freezer, minutes=5)
     await _switch(hass, "switch.heatkeeper_room_boost", True)
     await _set(hass, "binary_sensor.grid", "unavailable")
+    await _tick(hass, freezer, seconds=31)  # longer than a sensor blip
     assert _state(hass, "switch.heatkeeper_room_boost") == "off"
 
 
@@ -443,6 +446,7 @@ async def test_mode3_outage_and_auto_restore(hass, entry, calls, freezer) -> Non
     await _set(hass, "binary_sensor.grid", "unavailable")
     await _set(hass, "input_boolean.h1", "unavailable")
     await _set(hass, "input_boolean.h2", "unavailable")
+    await _tick(hass, freezer, seconds=31)  # longer than a sensor blip
     assert _state(hass, "sensor.heatkeeper_status") == "outage"
     assert _state(hass, "binary_sensor.heatkeeper_grid") == "off"
 
@@ -545,3 +549,328 @@ async def test_migrates_v01_settings_and_entities(hass: HomeAssistant, hass_stor
     assert registry.async_get_entity_id("number", DOMAIN, f"{config.entry_id}_night_target") is None
     assert registry.async_get_entity_id("button", DOMAIN, f"{config.entry_id}_z1_boost") is None
     assert registry.async_get_entity_id("switch", DOMAIN, f"{config.entry_id}_z1_boost")
+
+
+# Regression tests: command latency, unavailable devices, unload and restart.
+
+H1 = "input_boolean.h1"
+H2 = "input_boolean.h2"
+STATUS = "sensor.heatkeeper_status"
+GRID = "binary_sensor.grid"
+
+
+async def _outage_mode(hass, calls, freezer) -> None:
+    """Room heating in tariff + outages mode, after the startup grace."""
+    await _tick(hass, freezer, minutes=5)
+    await _no_stagger(hass)
+    await _select(hass, "tariff_outage")
+    await _set(hass, H1, "on")
+    calls["on"].clear()
+    calls["off"].clear()
+
+
+async def test_own_off_confirmed_late_is_not_manual(hass, entry, calls) -> None:
+    """A re-evaluation before the plug confirms must not turn our off into manual."""
+    await _heating_room(hass, calls)
+    await _set(hass, "sensor.t1", "21.5")
+    assert _targets(calls, "off") == [H1]
+    await _set(hass, "sensor.t1", "21.4")  # in band, plug still "on"
+    assert _state(hass, ROOM_STATUS) == "idle"
+    await _set(hass, H1, "off")
+    assert _state(hass, ROOM_STATUS) == "idle"
+    await _set(hass, "sensor.t1", "20.0")
+    assert _targets(calls, "on") == [H1]
+
+
+async def test_own_off_confirmed_after_room_got_cold(hass, entry, calls) -> None:
+    """Heat is needed again before the off lands: still ours, then on again."""
+    await _heating_room(hass, calls)
+    await _set(hass, "sensor.t1", "21.5")
+    await _set(hass, "sensor.t1", "19.0")
+    await _set(hass, H1, "off")
+    assert _state(hass, ROOM_STATUS) != "manual_off"
+    assert _targets(calls, "on") == [H1]
+
+
+async def test_manual_off_after_confirm_window(hass, entry, calls, freezer) -> None:
+    """An off we sent long ago does not excuse a later manual one."""
+    await _heating_room(hass, calls)
+    await _set(hass, "sensor.t1", "21.5")
+    await _set(hass, "sensor.t1", "19.0")  # the off got lost, keep heating
+    await _tick(hass, freezer, seconds=91)
+    await _set(hass, H1, "off")
+    assert _state(hass, ROOM_STATUS) == "manual_off"
+
+
+async def test_pending_on_is_kept_inside_band(hass, entry, calls) -> None:
+    """An "on" still on its way counts as heating."""
+    await _no_stagger(hass)
+    await _select(hass, "maintain")
+    await _set(hass, "sensor.t1", "20.8")
+    assert _state(hass, ROOM_STATUS) == "heating"
+
+
+async def test_pending_on_is_cancelled(hass, entry, calls, freezer) -> None:
+    """Mode off right after "on" was sent still sends "off"."""
+    await _no_stagger(hass)
+    await _select(hass, "maintain")
+    await _select(hass, "off")
+    assert H1 in _targets(calls, "off")
+    calls["off"].clear()
+    await _set(hass, H1, "on")  # the late "on" lands anyway
+    await _tick(hass, freezer, seconds=61)
+    assert _targets(calls, "off") == [H1]
+
+
+async def test_boost_reached_keeps_heating_if_mode_needs_it(hass, entry, calls) -> None:
+    """No off/on click when the normal target is above the boost target."""
+    await _heating_room(hass, calls)
+    await _number(hass, "number.heatkeeper_room_maintain_target", 23)
+    await _set(hass, "sensor.t1", "22.2")
+    await _switch(hass, "switch.heatkeeper_room_boost", True)
+    assert _state(hass, "switch.heatkeeper_room_boost") == "off"
+    assert _targets(calls, "off") == []
+    assert _state(hass, ROOM_STATUS) == "heating"
+
+
+async def test_mode_off_waits_for_unavailable_plug(hass, entry, calls, freezer) -> None:
+    """Mode off reaches a plug that was away, also across a reload."""
+    await _heating_room(hass, calls)
+    await _set(hass, H1, "unavailable")
+    await _select(hass, "off")
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    await _set(hass, H1, "on")
+    assert H1 in _targets(calls, "off")
+
+
+async def test_mode_off_retries_until_seen_off(hass, entry, calls, freezer) -> None:
+    """A lost command is re-sent; once off, a manual on is left alone."""
+    await _heating_room(hass, calls)
+    await _select(hass, "off")
+    await _tick(hass, freezer, seconds=61)
+    assert _targets(calls, "off") == [H1, H1]
+    await _set(hass, H1, "off")
+    calls["off"].clear()
+    await _set(hass, H1, "on")  # the user
+    await _tick(hass, freezer, minutes=5)
+    assert _targets(calls, "off") == []
+
+
+async def test_heating_mode_drops_pending_off(hass, entry, calls) -> None:
+    """Resuming control forgets an off that never reached the plug."""
+    await _heating_room(hass, calls)
+    await _set(hass, H1, "unavailable")
+    await _select(hass, "off")
+    await _select(hass, "maintain")
+    await _set(hass, H1, "on")
+    assert _targets(calls, "off") == []
+
+
+async def test_mode_off_without_sensor_leaves_heater(hass, entry, calls) -> None:
+    """A dead sensor does not switch off a user's heater in mode off."""
+    await _set(hass, H1, "on")
+    calls["off"].clear()
+    await _set(hass, "sensor.t1", "unavailable")
+    assert _targets(calls, "off") == []
+    assert _state(hass, ROOM_STATUS) == "off"
+
+
+async def test_unavailable_plug_takes_no_limit_slot(hass, entry, calls) -> None:
+    """The limit slot goes to a room that can actually heat."""
+    await _no_stagger(hass)
+    await _limit(hass, 1)
+    await _set(hass, "sensor.t1", "15")
+    await _set(hass, H1, "unavailable")
+    await _select(hass, "maintain")
+    assert _targets(calls, "on") == [H2]
+    assert _state(hass, ROOM_STATUS) == "no_heater"
+
+
+async def test_ignoring_plug_does_not_starve_starts(hass, entry, calls, freezer) -> None:
+    """A plug that never confirms does not win every start."""
+    await _number(hass, "number.heatkeeper_restore_stagger", 60)
+    await _set(hass, "sensor.t1", "15")
+    await _select(hass, "maintain")
+    await _tick(hass, freezer, seconds=61)
+    assert _targets(calls, "on") == [H1, H2]
+
+
+async def test_ignoring_plug_gives_up_limit_slot(hass, entry, calls, freezer) -> None:
+    """After three ignored commands another room gets the only slot."""
+    await _no_stagger(hass)
+    await _limit(hass, 1)
+    await _set(hass, "sensor.t1", "15")
+    await _select(hass, "maintain")
+    for _ in range(2):
+        await _tick(hass, freezer, seconds=61)
+    assert H2 not in _targets(calls, "on")
+    await _tick(hass, freezer, seconds=61)
+    assert H2 in _targets(calls, "on")
+
+
+@pytest.mark.parametrize("mode", ["maintain", "tariff"])
+async def test_plug_off_after_power_returns(hass, entry, calls, freezer, mode) -> None:
+    """A late plain "off" after a power cut is not a manual one."""
+    await _tick(hass, freezer, minutes=5)
+    await _number(hass, "number.heatkeeper_restore_delay", 0)
+    await _heating_room(hass, calls)
+    await _select(hass, mode)
+    await _set(hass, GRID, "off")
+    await _set(hass, GRID, "on")
+    await _set(hass, H1, "off")
+    assert _state(hass, ROOM_STATUS) != "manual_off"
+
+
+async def test_manual_off_after_grid_settled(hass, entry, calls, freezer) -> None:
+    """Two minutes after power returned a manual off counts again."""
+    await _tick(hass, freezer, minutes=5)
+    await _number(hass, "number.heatkeeper_restore_delay", 0)
+    await _heating_room(hass, calls)
+    await _set(hass, GRID, "off")
+    await _set(hass, GRID, "on")
+    await _tick(hass, freezer, seconds=121)
+    await _set(hass, H1, "off")
+    assert _state(hass, ROOM_STATUS) == "manual_off"
+
+
+async def test_removed_room_is_switched_off(hass, entry, calls) -> None:
+    """A heater no room uses any more is not left heating."""
+    await _heating_room(hass, calls)
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_ZONES: ZONES[1:]}
+    )
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == [H1]
+
+
+async def test_changed_heater_is_switched_off(hass, entry, calls) -> None:
+    """The old plug of a room is switched off when another is chosen."""
+    await _heating_room(hass, calls)
+    hass.states.async_set("input_boolean.h3", "off")
+    zones = [{**ZONES[0], "heater": "input_boolean.h3"}, ZONES[1]]
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_ZONES: zones}
+    )
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == [H1]
+
+
+async def test_disabled_entry_switches_heaters_off(hass, entry, calls) -> None:
+    """Disabling the integration does not leave heaters on."""
+    await _heating_room(hass, calls)
+    await hass.config_entries.async_set_disabled_by(
+        entry.entry_id, ConfigEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == [H1]
+
+
+async def test_removed_entry_switches_heaters_off(hass, entry, calls) -> None:
+    """Removing the integration does not leave heaters on."""
+    await _heating_room(hass, calls)
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == [H1]
+
+
+async def test_reload_keeps_heating(hass, entry, calls) -> None:
+    """An ordinary reload sends no off."""
+    await _heating_room(hass, calls)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == []
+
+
+async def test_removal_leaves_users_heater(hass, entry, calls) -> None:
+    """A heater the user turned on in mode off is not touched on removal."""
+    await _set(hass, H1, "on")
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == []
+
+
+@pytest.mark.parametrize("change", ["disable", "no_sensor", "no_heater"])
+async def test_recovery_does_not_stick(hass, entry, calls, freezer, change) -> None:
+    """A room that cannot heat does not hold the recovery phase."""
+    await _tick(hass, freezer, minutes=5)
+    await _select(hass, "tariff_outage")
+    await _set(hass, "sensor.t1", "15")
+    await _set(hass, "sensor.t2", "22")
+    await _set(hass, GRID, "off")
+    await _set(hass, GRID, "on")
+    await _tick(hass, freezer, minutes=6)
+    assert _state(hass, STATUS) == "recovery"
+    if change == "disable":
+        await _switch(hass, "switch.heatkeeper_room_enabled", False)
+    elif change == "no_sensor":
+        await _set(hass, "sensor.t1", "unavailable")
+    else:
+        await _set(hass, H1, "unavailable")
+    await _tick(hass, freezer, minutes=1)
+    assert _state(hass, STATUS) != "recovery"
+
+
+async def test_grid_blip_is_not_an_outage(hass, entry, calls, freezer) -> None:
+    """A short unavailable grid sensor changes nothing."""
+    await _outage_mode(hass, calls, freezer)
+    await _set(hass, GRID, "unavailable")
+    await _tick(hass, freezer, seconds=20)
+    assert _state(hass, STATUS) != "outage"
+    await _set(hass, GRID, "on")
+    await _tick(hass, freezer, seconds=20)
+    assert _state(hass, STATUS) != "outage"
+    assert _targets(calls, "off") == []
+
+
+async def test_grid_unavailable_becomes_outage(hass, entry, calls, freezer) -> None:
+    """After 30 s of unavailable it is an outage, without any other event."""
+    await _outage_mode(hass, calls, freezer)
+    await _set(hass, GRID, "unavailable")
+    await _tick(hass, freezer, seconds=30)
+    assert _state(hass, STATUS) == "outage"
+
+
+@pytest.mark.parametrize(
+    ("temp", "expected"), [("20.0", []), ("25.0", [H1]), ("unavailable", [H1])]
+)
+async def test_restart_with_unknown_grid(
+    hass, entry, calls, freezer, temp, expected
+) -> None:
+    """Until the grid is known keep running heaters, start none."""
+    await _outage_mode(hass, calls, freezer)
+    hass.states.async_set(GRID, "unavailable")
+    hass.states.async_set("sensor.t1", temp)
+    hass.states.async_set("sensor.t2", "15.0")
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _targets(calls, "off") == expected
+    assert _targets(calls, "on") == []
+
+
+async def test_non_finite_temperature(hass, entry, calls) -> None:
+    """A "nan" reading is no reading."""
+    await _heating_room(hass, calls)
+    await _set(hass, "sensor.t1", "nan")
+    assert _state(hass, ROOM_STATUS) == "no_sensor"
+    assert _targets(calls, "off") == [H1]
+
+
+async def test_outage_during_boost_in_mode_off_switches_off(hass, entry, calls) -> None:
+    """An outage cancels the one-shot heat; mode off must not leave the heater on."""
+    await _switch(hass, "switch.heatkeeper_room_boost", True)
+    await _set(hass, "input_boolean.h1", "on")
+    await _set(hass, "binary_sensor.grid", "off")
+    assert _state(hass, "switch.heatkeeper_room_boost") == "off"
+    assert _targets(calls, "off") == ["input_boolean.h1"]
+
+
+async def test_enabling_room_in_mode_off_keeps_pending_off(hass, entry, calls) -> None:
+    """Toggling a room in mode off does not drop an off the plug has not got."""
+    await _heating_room(hass, calls)
+    await _set(hass, "input_boolean.h1", "unavailable")
+    await _select(hass, "off")
+    await _switch(hass, "switch.heatkeeper_room_enabled", False)
+    await _switch(hass, "switch.heatkeeper_room_enabled", True)
+    await _set(hass, "input_boolean.h1", "on")
+    assert _targets(calls, "off") == ["input_boolean.h1"]
