@@ -136,11 +136,13 @@ yourself: `/heatkeeper_static/heatkeeper-room-card.js`, type `module`.
 If they are not in the list, reload the page bypassing the cache (Ctrl+Shift+R; in the mobile app:
 Settings → Companion app → Reset frontend cache).
 
-**HeatKeeper: tile** is a small room tile, half a section wide, with the temperature, target and the heater's
+**HeatKeeper: tile** is a small room tile, half a section wide by default, with the temperature, target and the heater's
 current power.
 
 - **Tap:** pause or resume; during a warm-up, cancel it.
 - **Hold:** start a warm-up, also from a pause.
+- **Narrower tile:** in the card's Layout tab pick 3 of 12 columns, or any width in the precise mode.
+  A narrow tile leaves out the power.
 
 ```yaml
 type: custom:heatkeeper-tile-card

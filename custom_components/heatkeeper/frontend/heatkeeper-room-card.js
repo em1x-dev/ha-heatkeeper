@@ -117,7 +117,7 @@ class HeatKeeperRoomCard extends HTMLElement {
   }
 
   getGridOptions() {
-    return { columns: 6, min_columns: 4, rows: this.getCardSize() };
+    return { columns: 6, rows: this.getCardSize() };
   }
 
   connectedCallback() {
@@ -396,7 +396,7 @@ const UI_STRINGS = {
     heating: "Опалення",
     off: "вимкнено",
     s_warm: "тепло",
-    s_paused: "на паузі",
+    s_paused: "пауза",
     s_queued: "черга",
     s_scheduled: "заплановано",
     s_blocked: "нема світла",
@@ -479,10 +479,12 @@ const UNKNOWN_LOOK = ["", "mdi:help"];
 const NOT_PAUSABLE = ["blocked", "no_heater", "disabled", "off"];
 
 const UI_STYLE = `
+  :host { display: block; height: 100%; container-type: inline-size; }
   ha-card { --hk-heat: var(--state-climate-heat-color, #ff8100); --hk-boost: var(--pink-color, #e91e63);
     --hk-pause: var(--blue-color, #2196f3); --hk-wait: var(--warning-color, #ffa600);
     --hk-bad: var(--error-color, #db4437); --hk-on: var(--success-color, #43a047);
-    --hk-mute: var(--secondary-text-color, #727272); }
+    --hk-mute: var(--secondary-text-color, #727272);
+    --hk-tint: color-mix(in srgb, var(--hk-mute) 16%, transparent); }
   .heat { --hk: var(--hk-heat); } .boost { --hk: var(--hk-boost); } .pause { --hk: var(--hk-pause); }
   .wait { --hk: var(--hk-wait); } .bad { --hk: var(--hk-bad); } .on { --hk: var(--hk-on); }
   .ic { position: relative; flex: none; width: 36px; height: 36px; border-radius: 50%;
@@ -524,6 +526,11 @@ function deg(hass, value) {
   return isNumber(value) ? `${num(hass, value, 1)}°` : "–";
 }
 
+/** Like deg(), but without a needless ".0". */
+function shortDeg(hass, value) {
+  return isNumber(value) ? `${num(hass, value, Number.isInteger(Number(value)) ? 0 : 1)}°` : "–";
+}
+
 /** Power of a room in watts; null when there is no usable sensor. */
 function watts(hass, zone) {
   const state = hass.states[zone.attributes.power_sensor];
@@ -538,23 +545,25 @@ function powerText(hass, value) {
     : `${num(hass, value, 0)} ${ui(hass, "watt")}`;
 }
 
+/** Status after the temperature: [hidden on a narrow tile, always shown]. */
 function shortStatus(hass, zone) {
   const a = zone.attributes;
   switch (zone.state) {
     case "heating":
     case "boost":
-      return `→ ${deg(hass, a.target_temperature)}`;
-    case "paused":
-      if (isNumber(a.pause_below)) return `· ${ui(hass, "until", deg(hass, a.pause_below))}`;
-      return `· ${a.pause_until ? ui(hass, "until", a.pause_until) : ui(hass, "s_paused")}`;
+      return ["", `→ ${shortDeg(hass, a.target_temperature)}`];
+    case "paused": {
+      const until = isNumber(a.pause_below) ? shortDeg(hass, a.pause_below) : a.pause_until;
+      return until ? [ui(hass, "until", ""), until] : ["", ui(hass, "s_paused")];
+    }
     case "manual_off":
-      return `· ${ui(hass, "s_paused")}`;
+      return ["", ui(hass, "s_paused")];
     case "idle":
-      return `· ${ui(hass, "s_warm")}`;
+      return ["", ui(hass, "s_warm")];
     case "off":
-      return `· ${ui(hass, "off")}`;
+      return ["", ui(hass, "off")];
     default:
-      return `· ${UI_STRINGS.en[`s_${zone.state}`] ? ui(hass, `s_${zone.state}`) : zone.state}`;
+      return ["", UI_STRINGS.en[`s_${zone.state}`] ? ui(hass, `s_${zone.state}`) : zone.state];
   }
 }
 
@@ -615,7 +624,9 @@ class HeatKeeperTileCard extends HTMLElement {
   }
 
   getGridOptions() {
-    return { columns: 6, min_columns: 4, rows: 1, min_rows: 1 };
+    // No min_columns: outside its precise mode the size picker of Home Assistant
+    // rounds it up to a multiple of 3. The tile adapts to its width instead.
+    return { columns: 6, rows: 1 };
   }
 
   disconnectedCallback() {
@@ -636,18 +647,30 @@ class HeatKeeperTileCard extends HTMLElement {
         .text { position: relative; }
         .top { display: flex; align-items: baseline; gap: 6px; }
         .power { flex: none; font-size: 11px; color: var(--hk-mute); font-variant-numeric: tabular-nums; }
+        @container (max-width: 150px) {
+          ha-card { padding: 0 6px; gap: 6px; }
+          .ic { width: 28px; height: 28px; --mdc-icon-size: 16px; }
+          .name { font-size: 13px; }
+          .sub { font-size: 11px; }
+          .power, .wide { display: none; }
+        }
+        @container (max-width: 100px) {
+          .ic { width: 4px; height: 32px; border-radius: 2px; }
+          .ic::before { border-radius: 2px; opacity: 1; }
+          .ic ha-icon { display: none; }
+        }
       </style>
       <ha-card role="button" tabindex="0">
         <div class="fill"></div>
         <div class="ic"><ha-icon></ha-icon></div>
         <div class="text grow">
           <div class="top"><div class="name cut grow"></div><div class="power"></div></div>
-          <div class="sub cut"></div>
+          <div class="sub cut"><span class="temp"></span><span class="wide"></span><span class="status"></span></div>
         </div>
       </ha-card>`;
     const card = root.querySelector("ha-card");
     this._els = { card };
-    for (const key of ["ic", "name", "power", "sub"]) this._els[key] = root.querySelector(`.${key}`);
+    for (const key of ["ic", "name", "power", "temp", "wide", "status"]) this._els[key] = root.querySelector(`.${key}`);
     this._els.icon = root.querySelector("ha-icon");
     card.addEventListener("pointerdown", (ev) => this._press(ev));
     card.addEventListener("pointermove", (ev) => {
@@ -718,7 +741,8 @@ class HeatKeeperTileCard extends HTMLElement {
     els.icon.setAttribute("icon", icon);
     if (!zone) {
       els.name.textContent = this._config.name || this._config.entity;
-      els.sub.textContent = ui(hass, "missing");
+      els.temp.textContent = els.wide.textContent = "";
+      els.status.textContent = ui(hass, "missing");
       els.power.textContent = "";
       return;
     }
@@ -726,7 +750,10 @@ class HeatKeeperTileCard extends HTMLElement {
     const power = this._config.show_power === false ? null : watts(hass, zone);
     els.name.textContent = this._config.name || a.zone_name;
     els.power.textContent = power >= 1 ? powerText(hass, power) : "";
-    els.sub.textContent = `${deg(hass, a.current_temperature)} ${shortStatus(hass, zone)}`;
+    const [wide, status] = shortStatus(hass, zone);
+    els.temp.textContent = `${deg(hass, a.current_temperature)}${status.startsWith("→") ? " " : " · "}`;
+    els.wide.textContent = wide;
+    els.status.textContent = status;
     els.card.title = ui(hass, "tile_hint");
     els.card.setAttribute(
       "aria-label",
@@ -775,7 +802,7 @@ class HeatKeeperHomeCard extends HTMLElement {
   }
 
   getGridOptions() {
-    return { columns: 12, min_columns: 6, rows: "auto" };
+    return { columns: 12, rows: "auto" };
   }
 
   disconnectedCallback() {
@@ -822,15 +849,23 @@ class HeatKeeperHomeCard extends HTMLElement {
         .title { display: flex; gap: 4px; }
         .targets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding-top: 8px; }
         .targets button { text-align: center; padding: 6px 4px; border-radius: 10px;
-          background: var(--secondary-background-color); color: var(--primary-text-color); }
+          background: var(--hk-tint); color: var(--primary-text-color); }
         .targets button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--primary-color); }
         .targets b { font-weight: 500; font-size: 14px; }
         .targets span { display: block; font-size: 12px; line-height: 16px; }
         .edit { padding: 8px 0 4px; }
         .chip { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px;
-          border-radius: 18px; font-size: 13px; background: var(--secondary-background-color);
+          border-radius: 18px; font-size: 13px; background: var(--hk-tint);
           color: var(--primary-text-color); --mdc-icon-size: 18px; }
         .value { min-width: 56px; text-align: center; font-size: 18px; font-weight: 500; }
+        @container (max-width: 260px) {
+          .row { flex-wrap: wrap; justify-content: flex-end; }
+          .open, .head .grow { flex-basis: 100%; }
+          .edit { justify-content: center; }
+          .edit .chip, .edit .grow.sub { flex-basis: 100%; justify-content: center; text-align: center; }
+          .edit .grow:not(.sub) { display: none; }
+          .targets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
       </style>
       <ha-card></ha-card>`;
     this._card = root.querySelector("ha-card");
