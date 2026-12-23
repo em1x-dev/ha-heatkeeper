@@ -483,7 +483,8 @@ const UI_STYLE = `
   ha-card { --hk-heat: var(--state-climate-heat-color, #ff8100); --hk-boost: var(--pink-color, #e91e63);
     --hk-pause: var(--blue-color, #2196f3); --hk-wait: var(--warning-color, #ffa600);
     --hk-bad: var(--error-color, #db4437); --hk-on: var(--success-color, #43a047);
-    --hk-mute: var(--secondary-text-color, #727272); }
+    --hk-mute: var(--secondary-text-color, #727272);
+    --hk-tint: color-mix(in srgb, var(--hk-mute) 16%, transparent); }
   .heat { --hk: var(--hk-heat); } .boost { --hk: var(--hk-boost); } .pause { --hk: var(--hk-pause); }
   .wait { --hk: var(--hk-wait); } .bad { --hk: var(--hk-bad); } .on { --hk: var(--hk-on); }
   .ic { position: relative; flex: none; width: 36px; height: 36px; border-radius: 50%;
@@ -848,13 +849,13 @@ class HeatKeeperHomeCard extends HTMLElement {
         .title { display: flex; gap: 4px; }
         .targets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding-top: 8px; }
         .targets button { text-align: center; padding: 6px 4px; border-radius: 10px;
-          background: var(--secondary-background-color); color: var(--primary-text-color); }
+          background: var(--hk-tint); color: var(--primary-text-color); }
         .targets button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--primary-color); }
         .targets b { font-weight: 500; font-size: 14px; }
         .targets span { display: block; font-size: 12px; line-height: 16px; }
         .edit { padding: 8px 0 4px; }
         .chip { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px;
-          border-radius: 18px; font-size: 13px; background: var(--secondary-background-color);
+          border-radius: 18px; font-size: 13px; background: var(--hk-tint);
           color: var(--primary-text-color); --mdc-icon-size: 18px; }
         .value { min-width: 56px; text-align: center; font-size: 18px; font-weight: 500; }
         @container (max-width: 260px) {
