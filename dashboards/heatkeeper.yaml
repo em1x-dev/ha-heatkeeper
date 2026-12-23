@@ -1,4 +1,4 @@
-# HeatKeeper example: one section with global controls + one room card per room.
+# HeatKeeper example: whole-home card with global controls + one tile per room.
 # Paste into a dashboard's raw configuration editor, or copy single cards.
 # Room entity ids follow the room names Кухня/Вітальня/Офіс/Спальня.
 title: Опалення
@@ -14,6 +14,7 @@ views:
           - type: heading
             heading: Опалення
             icon: mdi:radiator
+          - type: custom:heatkeeper-home-card
           - type: tile
             entity: select.heatkeeper_mode
             grid_options:
@@ -60,14 +61,11 @@ views:
           - type: heading
             heading: Кімнати
             icon: mdi:home-thermometer
-          - type: custom:heatkeeper-room-card
+          - type: custom:heatkeeper-tile-card
             entity: sensor.heatkeeper_kukhnia_zone_status
-          - type: custom:heatkeeper-room-card
+          - type: custom:heatkeeper-tile-card
             entity: sensor.heatkeeper_vitalnia_zone_status
-            show_presence: true
-          - type: custom:heatkeeper-room-card
+          - type: custom:heatkeeper-tile-card
             entity: sensor.heatkeeper_ofis_zone_status
-            show_presence: true
-          - type: custom:heatkeeper-room-card
+          - type: custom:heatkeeper-tile-card
             entity: sensor.heatkeeper_spalnia_zone_status
-            show_presence: true

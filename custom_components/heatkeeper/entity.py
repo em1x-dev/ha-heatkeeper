@@ -78,10 +78,8 @@ class HeatKeeperEntity(Entity):
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to controller updates."""
-        if self._zone is not None:
-            self._zone.entity_ids[f"{self._platform_domain}.{self._key}"] = (
-                self.entity_id
-            )
+        owner = self._controller if self._zone is None else self._zone
+        owner.entity_ids[f"{self._platform_domain}.{self._key}"] = self.entity_id
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass, self._controller.signal, self.async_write_ha_state

@@ -23,15 +23,16 @@ Each room has one plug and one temperature sensor. The integration handles a two
 | Tariff entity | Current tariff zone, e.g. `select.daily_energy` with states `peak`/`offpeak`. List the "cheap" states comma separated (default `on, offpeak`). If empty, the cheap zone comes from the "Cheap tariff: start/end" times. |
 | Grid presence entity | Any entity that is on while there is power (a sensor, a plug, …). `unavailable` for 30 s or longer also counts as "no power". |
 
-**Rooms.** For every room set a name, a heater plug, a temperature sensor, an optional humidity sensor and
-the **"Room has an owner"** checkbox. A room with an owner gets its own presence switch. A room without an owner
+**Rooms.** For every room set a name, a heater plug, a temperature sensor, an optional humidity sensor,
+an optional power sensor and the **"Room has an owner"** checkbox.
+If no power sensor is set, the one on the plug's own device is used. A room with an owner gets its own presence switch. A room without an owner
 (kitchen, living room) follows the shared "Presence: someone home" switch.
 
 ## Modes
 
 | Mode | Behaviour |
 |---|---|
-| **Off** | Switching to this mode turns all heaters off (retrying until each plug reports off); after that they are left alone. One-shot heat still works. |
+| **Off** | Switching to this mode turns all heaters off (retrying until each plug reports off); after that they are left alone. Warm-up still works. |
 | **Maintain temperature** | Heating turns on at `t ≤ target − delta` and off at `t ≥ target + delta`. |
 | **Two-zone tariff** | Cheap zone: *night target*. Shortly before the cheap zone ends: *pre-morning boost*. Expensive zone: day target *home* or *away* depending on presence. With **Day heating** off, a room is heated only at night. |
 | **Tariff + outages** | Same, plus power-outage protection (see below). |
@@ -83,52 +84,89 @@ or from an automation and set **Heater limit: max at once** (`number.heatkeeper_
   by **Heater limit: swap margin** (0.3°).
 - A room left out shows **Waiting for its turn**; its heater is switched off.
 - Turning the limit on, or lowering it, switches extra heaters off at once, ignoring the min run time.
-- Rooms turned off by hand and disabled rooms do not count.
-- One-shot heat goes first.
+- Paused rooms and disabled rooms do not count.
+- Warm-up goes first.
 
 The limit counts heaters, not watts: HeatKeeper does not see other appliances. Your automation decides
 when to turn the limit on and how many heaters fit.
 
-### Turning a heater off by hand
+### Pause
 
-If a heater is switched off while it is heating (by its plug, a button or another automation),
-HeatKeeper leaves it off and the room status becomes **Turned off manually**, however cold the room gets.
+Tap a room tile, or turn on `switch.heatkeeper_<room>_pause`, to stop heating a room for now.
 
-- **Heating resumes** when someone turns the plug back on, the mode changes, the room's "Control enabled"
-  switch is toggled, one-shot heat is started or a power outage is detected.
-- A running one-shot heat is cancelled.
-- This survives Home Assistant restarts.
+| How the room was stopped | Heats again |
+|---|---|
+| **Paused, room at or above its target** | When it cools down to `target − delta`, or when the tariff zone changes |
+| **Paused, room below its target** | When the tariff zone changes (otherwise it would heat again at once) |
+| **Plug switched off while heating** (by its button, in Home Assistant or by another automation) | Only when resumed |
+
+- **Resume any time:** tap again, turn the pause switch off, start a warm-up or turn the plug on.
+  Changing the mode or toggling "Control enabled" ends a pause too.
+- Pausing cancels a running warm-up. In the **Off** mode there is nothing to pause.
+- Pauses survive Home Assistant restarts and power outages.
+- The "until 23:00" on the cards comes from the "Cheap tariff: start/end" times, even when the tariff
+  comes from an entity. The pause itself ends when the entity changes.
 - With a grid entity configured, a plug switching off during a power cut or within 2 minutes after power
-  returns is not treated as manual.
-- A heater that is already off cannot be "held" this way: use "Control enabled" to keep a room from starting.
-- HeatKeeper still turns off a heater that is on above the target.
+  returns is not treated as switched off by hand. Neither is one that switched off shortly before the
+  outage was detected.
+- To keep a room off for long, use its "Control enabled" switch.
+- To limit the load from an automation, use the heater limit, not the plugs: a plug switched off by an
+  automation waits to be resumed.
 - Without a grid entity, a plug that lost power and came back reporting a plain `off`
   (without going `unavailable` first) looks like a manual off.
 
-### One-shot heat
+### Warm-up
 
-There is a **One-shot heat** switch for every room and one for the whole home.
+There is a **Warm-up** switch for every room and one for the whole home.
 
-- **On:** the room heats to its *Target: one-shot heat*. Then the heater turns off,
+- **On:** the room heats to its *Target: warm-up*. Then the heater turns off,
   the switch turns itself off, and the normal mode logic takes over.
-- **Off by hand:** cancels the one-shot heat.
-- **Presence** does not affect one-shot heat, so you can start it remotely.
+- **Off by hand:** cancels the warm-up.
+- **Presence** does not affect warm-up, so you can start it remotely.
 - **No power** (with a grid entity configured): the request becomes **Scheduled**
   and starts after power returns and the delay passes.
-- **Power lost while heating:** the one-shot heat is cancelled.
+- **Power lost while heating:** the warm-up is cancelled.
 
-## Room card
+## Cards
 
-The integration adds the **HeatKeeper: room** card to every dashboard
-(it registers itself as a dashboard resource, so it loads before the view is built):
-**Edit dashboard → Add card → HeatKeeper: room**. With YAML-mode dashboards, add the resource
+The integration adds its cards to every dashboard
+(it registers itself as a dashboard resource, so they load before the view is built):
+**Edit dashboard → Add card → HeatKeeper**. With YAML-mode dashboards, add the resource
 yourself: `/heatkeeper_static/heatkeeper-room-card.js`, type `module`.
-If it is not in the list, reload the page bypassing the cache (Ctrl+Shift+R; in the mobile app:
+If they are not in the list, reload the page bypassing the cache (Ctrl+Shift+R; in the mobile app:
 Settings → Companion app → Reset frontend cache).
 
-- Shows the room status and current target, e.g. "Heating · 21.0°".
-- Optionally shows temperature, humidity and the presence switch.
-- **Tap** opens the details, **hold** toggles one-shot heat.
+**HeatKeeper: tile** is a small room tile, half a section wide, with the temperature, target and the heater's
+current power.
+
+- **Tap:** pause or resume; during a warm-up, cancel it.
+- **Hold:** start a warm-up, also from a pause.
+
+```yaml
+type: custom:heatkeeper-tile-card
+entity: sensor.heatkeeper_office_zone_status
+show_power: true
+```
+
+**HeatKeeper: home** shows all rooms in one card. Tap a room to change its targets and presence.
+
+- `−`/`+` change the selected target **permanently**. The one that applies now is preselected.
+- The power button switches between **Off** and **Tariff + outages** for the whole home.
+- The total power counts only the heaters of the rooms in the card.
+- `rooms` is optional: without it all rooms are shown.
+
+```yaml
+type: custom:heatkeeper-home-card
+show_header: true
+rooms:
+  - sensor.heatkeeper_office_zone_status
+  - entity: sensor.heatkeeper_bedroom_zone_status
+    name: Kids
+```
+
+Own room names can be set only in YAML.
+
+**HeatKeeper: room** is the previous card. Tap opens the details, hold toggles a warm-up.
 
 ```yaml
 type: custom:heatkeeper-room-card
@@ -151,7 +189,7 @@ Entity ids do not depend on the UI language. `<room>` is the room name as a slug
 |---|---|
 | `select.heatkeeper_mode` | Mode |
 | `switch.heatkeeper_presence`, `switch.heatkeeper_presence_auto` | Presence: someone home / auto |
-| `switch.heatkeeper_boost` | One-shot heat for the whole home |
+| `switch.heatkeeper_boost` | Warm-up for the whole home |
 | `button.heatkeeper_resume` | Resume heating after an outage |
 | `number.heatkeeper_delta` | Hysteresis (±) |
 | `time.heatkeeper_cheap_start`, `time.heatkeeper_cheap_end`, `number.heatkeeper_preheat_lead` | Cheap tariff: start, end, boost before end |
@@ -168,8 +206,9 @@ Entity ids do not depend on the UI language. `<room>` is the room name as a slug
 | `switch.heatkeeper_<room>_enabled` | Control enabled |
 | `switch.heatkeeper_<room>_presence` | Presence (rooms with an owner only) |
 | `switch.heatkeeper_<room>_day_heating` | Day heating |
-| `switch.heatkeeper_<room>_boost` | One-shot heat |
-| `number.heatkeeper_<room>_…_target` | Targets: maintain, night, pre-morning boost, day home/away, one-shot heat, after outage |
+| `switch.heatkeeper_<room>_boost` | Warm-up |
+| `switch.heatkeeper_<room>_pause` | Pause; also on after the plug was switched off by hand |
+| `number.heatkeeper_<room>_…_target` | Targets: maintain, night, pre-morning boost, day home/away, warm-up, after outage |
 | `sensor.heatkeeper_<room>_zone_status`, `sensor.heatkeeper_<room>_zone_target` | Status and current target |
 
 Settings survive Home Assistant restarts.
@@ -191,7 +230,7 @@ automation:
           entity_id: switch.heatkeeper_office_presence
 ```
 
-**Zigbee button → one-shot heat** (Zigbee2MQTT example):
+**Zigbee button → warm-up** (Zigbee2MQTT example):
 
 ```yaml
 automation:

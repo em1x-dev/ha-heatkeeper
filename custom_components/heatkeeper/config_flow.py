@@ -34,6 +34,7 @@ from .const import (
     CONF_ZONE_ID,
     CONF_ZONE_NAME,
     CONF_ZONE_OWN_PRESENCE,
+    CONF_ZONE_POWER,
     CONF_ZONE_TEMPERATURE,
     CONF_ZONES,
     DEFAULT_GRID_ON_STATES,
@@ -49,7 +50,13 @@ SOURCE_KEYS = (
     CONF_GRID_ENTITY,
     CONF_GRID_ON_STATES,
 )
-ZONE_KEYS = (CONF_ZONE_NAME, CONF_ZONE_HEATER, CONF_ZONE_TEMPERATURE, CONF_ZONE_HUMIDITY)
+ZONE_KEYS = (
+    CONF_ZONE_NAME,
+    CONF_ZONE_HEATER,
+    CONF_ZONE_TEMPERATURE,
+    CONF_ZONE_HUMIDITY,
+    CONF_ZONE_POWER,
+)
 
 
 def _suggested(values: dict[str, Any], key: str) -> dict[str, Any]:
@@ -99,6 +106,9 @@ def _zone_schema(values: dict[str, Any], add_another: bool) -> vol.Schema:
         vol.Optional(
             CONF_ZONE_HUMIDITY, description=_suggested(values, CONF_ZONE_HUMIDITY)
         ): EntitySelector(EntitySelectorConfig(domain="sensor", device_class="humidity")),
+        vol.Optional(
+            CONF_ZONE_POWER, description=_suggested(values, CONF_ZONE_POWER)
+        ): EntitySelector(EntitySelectorConfig(domain="sensor", device_class="power")),
         vol.Optional(
             CONF_ZONE_OWN_PRESENCE, default=values.get(CONF_ZONE_OWN_PRESENCE, True)
         ): BooleanSelector(),

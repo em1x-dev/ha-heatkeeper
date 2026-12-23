@@ -115,6 +115,9 @@ async def _async_register_card_resource(hass: HomeAssistant) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: HeatKeeperConfigEntry) -> bool:
     """Set up HeatKeeper from a config entry."""
     controller = HeatKeeperController(hass, entry)
+    for zone in controller.zones.values():
+        if not zone.power_entity:
+            zone.power_entity = _find_power_sensor(hass, zone.heater)
     await controller.async_load()
     entry.runtime_data = controller
     # Register the main device first so room devices can link to its id.
@@ -171,6 +174,21 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         await controller.async_halt()
         await controller.async_release(lost)
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+def _find_power_sensor(hass: HomeAssistant, heater: str) -> str | None:
+    """Return the power sensor of the plug's own device, if there is exactly one."""
+    registry = er.async_get(hass)
+    plug = registry.async_get(heater)
+    if plug is None or plug.device_id is None:
+        return None
+    found = [
+        e.entity_id
+        for e in er.async_entries_for_device(registry, plug.device_id)
+        if e.domain == "sensor"
+        and (e.device_class or e.original_device_class) == "power"
+    ]
+    return found[0] if len(found) == 1 else None
 
 
 def _remove_stale_zone_devices(
