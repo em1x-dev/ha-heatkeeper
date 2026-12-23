@@ -11,7 +11,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import HeatKeeperConfigEntry
-from .const import STATUSES, ZONE_STATUSES
+from .const import (
+    S_HEATER_LIMIT,
+    S_MAX_HEATERS,
+    S_MODE,
+    STATUSES,
+    ZONE_STATUSES,
+    ZONE_TARGETS,
+)
 from .entity import HeatKeeperEntity
 
 
@@ -53,6 +60,16 @@ class StatusSensor(HeatKeeperEntity, SensorEntity):
             "cheap_tariff": c.cheap,
             "grid_ok": c.grid_ok,
             "phase": c.phase,
+            "mode": c.settings[S_MODE],
+            "mode_entity": c.entity_ids.get("select.mode"),
+            "heater_limit": (
+                c.settings[S_MAX_HEATERS] if c.settings[S_HEATER_LIMIT] else None
+            ),
+            "zones": [
+                z.entity_ids["sensor.zone_status"]
+                for z in c.zones.values()
+                if "sensor.zone_status" in z.entity_ids
+            ],
             "heating_zones": [
                 z.name for z in c.zones.values() if z.status in ("heating", "boost")
             ],
@@ -79,6 +96,21 @@ class ZoneStatusSensor(HeatKeeperEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ZONE_STATUSES
     _attr_icon = "mdi:radiator"
+    # Only for the cards: no need to keep them in the history database.
+    _unrecorded_attributes = frozenset(
+        {
+            "heater",
+            "temperature_sensor",
+            "humidity_sensor",
+            "power_sensor",
+            "boost_entity",
+            "pause_entity",
+            "presence_entity",
+            "day_heating_entity",
+            "target_entity",
+            "target_entities",
+        }
+    )
 
     @property
     def native_value(self) -> str:
@@ -101,7 +133,19 @@ class ZoneStatusSensor(HeatKeeperEntity, SensorEntity):
             "humidity_sensor": zone.humidity_entity,
             "boost_entity": ids.get("switch.boost"),
             "presence_entity": ids.get("switch.presence")
-            or self._controller.global_presence_entity,
+            or self._controller.entity_ids.get("switch.presence"),
+            "own_presence": zone.own_presence,
+            "pause": zone.pause_kind,
+            "pause_until": self._controller.pause_until(zone),
+            "pause_below": self._controller.pause_below(zone),
+            "pause_entity": ids.get("switch.pause"),
+            "power_sensor": zone.power_entity,
+            "active_target": zone.active_target,
+            "target_entities": {
+                key: ids[f"number.{key}"]
+                for key in ZONE_TARGETS
+                if f"number.{key}" in ids
+            },
             "day_heating_entity": ids.get("switch.day_heating"),
             "target_entity": ids.get("sensor.zone_target"),
         }

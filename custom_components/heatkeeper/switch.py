@@ -23,6 +23,7 @@ from .controller import HeatKeeperController, Zone
 from .entity import HeatKeeperEntity
 
 BOOST = "boost"
+PAUSE = "pause"
 
 
 async def async_setup_entry(
@@ -45,6 +46,7 @@ async def async_setup_entry(
         if zone.own_presence:
             entities.append(ZoneSettingSwitch(c, zone, Z_PRESENCE, "mdi:account"))
         entities.append(ZoneBoostSwitch(c, BOOST, zone))
+        entities.append(ZonePauseSwitch(c, PAUSE, zone))
     async_add_entities(entities)
 
 
@@ -84,11 +86,6 @@ class GlobalPresenceSwitch(HeatKeeperEntity, SwitchEntity):
 
     _platform_domain = "switch"
     _attr_icon = "mdi:home-account"
-
-    async def async_added_to_hass(self) -> None:
-        """Let zones without an owner point the card to this switch."""
-        await super().async_added_to_hass()
-        self._controller.global_presence_entity = self.entity_id
 
     @property
     def is_on(self) -> bool:
@@ -168,3 +165,23 @@ class ZoneBoostSwitch(HeatKeeperEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Cancel."""
         await self._controller.async_cancel_boost(self._zone.id)
+
+
+class ZonePauseSwitch(HeatKeeperEntity, SwitchEntity):
+    """Room paused; also on after the plug was switched off by hand."""
+
+    _platform_domain = "switch"
+    _attr_icon = "mdi:pause-circle-outline"
+
+    @property
+    def is_on(self) -> bool:
+        """On while the room is paused."""
+        return self._zone.pause_kind is not None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Pause."""
+        await self._controller.async_pause(self._zone.id)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Resume."""
+        await self._controller.async_unpause(self._zone.id)

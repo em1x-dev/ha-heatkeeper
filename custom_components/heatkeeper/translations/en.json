@@ -25,10 +25,12 @@
           "heater": "Heater plug",
           "temperature": "Temperature sensor",
           "humidity": "Humidity sensor (optional)",
+          "power": "Power sensor (optional)",
           "own_presence": "Room has an owner (own presence switch)",
           "add_another": "Add another room after this one"
         },
         "data_description": {
+          "power": "Shown on the cards. If empty, the power sensor of the plug's own device is used.",
           "own_presence": "Otherwise the room follows 'Presence: someone home'."
         }
       }
@@ -75,9 +77,11 @@
           "heater": "Heater plug",
           "temperature": "Temperature sensor",
           "humidity": "Humidity sensor (optional)",
+          "power": "Power sensor (optional)",
           "own_presence": "Room has an owner (own presence switch)"
         },
         "data_description": {
+          "power": "Shown on the cards. If empty, the power sensor of the plug's own device is used.",
           "own_presence": "Otherwise the room follows 'Presence: someone home'."
         }
       },
@@ -94,9 +98,11 @@
           "heater": "Heater plug",
           "temperature": "Temperature sensor",
           "humidity": "Humidity sensor (optional)",
+          "power": "Power sensor (optional)",
           "own_presence": "Room has an owner (own presence switch)"
         },
         "data_description": {
+          "power": "Shown on the cards. If empty, the power sensor of the plug's own device is used.",
           "own_presence": "Otherwise the room follows 'Presence: someone home'."
         }
       },
@@ -169,7 +175,7 @@
         "name": "Target: day, away"
       },
       "boost_target": {
-        "name": "Target: one-shot heat"
+        "name": "Target: warm-up"
       },
       "outage_target": {
         "name": "Target: after outage (0 = skip)"
@@ -183,7 +189,7 @@
         "name": "Presence: auto (any room)"
       },
       "boost_all": {
-        "name": "One-shot heat"
+        "name": "Warm-up"
       },
       "heater_limit": {
         "name": "Heater limit"
@@ -201,7 +207,10 @@
         "name": "Presence"
       },
       "boost": {
-        "name": "One-shot heat"
+        "name": "Warm-up"
+      },
+      "pause": {
+        "name": "Pause"
       }
     },
     "time": {
@@ -240,7 +249,7 @@
         "state": {
           "heating": "Heating",
           "idle": "Idle",
-          "boost": "One-shot heat",
+          "boost": "Warm-up",
           "scheduled": "Scheduled",
           "off": "Off",
           "day_off": "No day heating",
@@ -249,7 +258,8 @@
           "blocked": "No power",
           "manual_off": "Turned off manually",
           "queued": "Waiting for its turn",
-          "no_heater": "Heater unavailable"
+          "no_heater": "Heater unavailable",
+          "paused": "Paused"
         }
       },
       "zone_target": {

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "heatkeeper"
-VERSION: Final = "0.2.5"
+VERSION: Final = "0.3.0"
 STORAGE_VERSION: Final = 1
 
 # Config entry options: external entities the controller reads.
@@ -21,6 +21,7 @@ CONF_ZONE_NAME: Final = "name"
 CONF_ZONE_HEATER: Final = "heater"
 CONF_ZONE_TEMPERATURE: Final = "temperature"
 CONF_ZONE_HUMIDITY: Final = "humidity"
+CONF_ZONE_POWER: Final = "power"
 CONF_ZONE_OWN_PRESENCE: Final = "own_presence"
 
 DEFAULT_TARIFF_CHEAP_STATES: Final = "on, offpeak"
@@ -68,6 +69,7 @@ ZONE_BLOCKED: Final = "blocked"
 ZONE_MANUAL_OFF: Final = "manual_off"
 ZONE_QUEUED: Final = "queued"
 ZONE_NO_HEATER: Final = "no_heater"
+ZONE_PAUSED: Final = "paused"
 ZONE_STATUSES: Final = [
     ZONE_HEATING,
     ZONE_IDLE,
@@ -81,12 +83,20 @@ ZONE_STATUSES: Final = [
     ZONE_MANUAL_OFF,
     ZONE_QUEUED,
     ZONE_NO_HEATER,
+    ZONE_PAUSED,
 ]
 
 # One-shot heat state of a zone.
 BOOST_NONE: Final = None
 BOOST_ACTIVE: Final = "active"
 BOOST_QUEUED: Final = "queued"
+
+# Why a room is paused. "warm": until it cools down to the switch-on threshold;
+# "tariff": until the tariff zone changes; "manual": the plug was switched off
+# from outside, so only a person (or an automation) ends it.
+PAUSE_WARM: Final = "warm"
+PAUSE_TARIFF: Final = "tariff"
+PAUSE_MANUAL: Final = "manual"
 
 # Grid state machine phases.
 PHASE_NORMAL: Final = "normal"

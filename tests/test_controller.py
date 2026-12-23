@@ -8,6 +8,7 @@ import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
@@ -15,6 +16,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from custom_components.heatkeeper import _find_power_sensor
 from custom_components.heatkeeper.const import CONF_GRID_ENTITY, CONF_ZONES, DOMAIN
 
 from .conftest import ZONES
@@ -874,3 +876,210 @@ async def test_enabling_room_in_mode_off_keeps_pending_off(hass, entry, calls) -
     await _switch(hass, "switch.heatkeeper_room_enabled", True)
     await _set(hass, "input_boolean.h1", "on")
     assert _targets(calls, "off") == ["input_boolean.h1"]
+
+
+ROOM_PAUSE = "switch.heatkeeper_room_pause"
+
+
+def _attrs(hass: HomeAssistant, entity_id: str = ROOM_STATUS) -> dict:
+    return hass.states.get(entity_id).attributes
+
+
+async def _paused_warm_room(hass, calls) -> None:
+    """Room at its target (21), heater on, then paused."""
+    await _heating_room(hass, calls)
+    await _set(hass, "sensor.t1", "21.2")
+    await _switch(hass, ROOM_PAUSE, True)
+    assert _targets(calls, "off") == ["input_boolean.h1"]
+    await _set(hass, "input_boolean.h1", "off")
+    assert _state(hass, ROOM_STATUS) == "paused"
+
+
+async def test_warm_pause_ends_when_room_cools_down(hass, entry, calls) -> None:
+    """A warm room stays off inside the band and heats again below it."""
+    await _paused_warm_room(hass, calls)
+    assert _attrs(hass)["pause"] == "warm"
+    assert _attrs(hass)["pause_below"] == 20.5
+    await _set(hass, "sensor.t1", "20.6")
+    assert _state(hass, ROOM_PAUSE) == "on"
+    await _set(hass, "sensor.t1", "20.5")
+    assert _state(hass, ROOM_PAUSE) == "off"
+    assert _targets(calls, "on") == ["input_boolean.h1"]
+
+
+async def test_cold_pause_lasts_until_tariff_change(hass, entry, calls, freezer) -> None:
+    """A room below its target does not resume at once, but with the next tariff."""
+    await _at(hass, freezer, "12:00")
+    await _heating_room(hass, calls)  # 20.0, target 21
+    await _switch(hass, ROOM_PAUSE, True)
+    await _set(hass, "input_boolean.h1", "off")
+    assert _attrs(hass)["pause"] == "tariff"
+    assert _attrs(hass)["pause_until"] == "23:00"
+    await _set(hass, "sensor.t1", "15.0")
+    await _at(hass, freezer, "22:59")
+    assert _state(hass, ROOM_STATUS) == "paused"
+    assert _targets(calls, "on") == []
+    await _at(hass, freezer, "23:01")
+    assert _state(hass, ROOM_PAUSE) == "off"
+    assert _targets(calls, "on") == ["input_boolean.h1"]
+
+
+async def test_warm_pause_ends_with_tariff_change(hass, entry, calls, freezer) -> None:
+    """A warm pause does not outlive the tariff zone either."""
+    await _at(hass, freezer, "12:00")
+    await _paused_warm_room(hass, calls)
+    await _at(hass, freezer, "23:01")
+    assert _state(hass, ROOM_PAUSE) == "off"
+
+
+async def test_pause_survives_unavailable_tariff_entity(hass, entry, calls, freezer) -> None:
+    """The time window is only a guess while the tariff entity is unavailable."""
+    hass.states.async_set("select.daily_energy", "offpeak")
+    hass.config_entries.async_update_entry(
+        entry, options=dict(entry.options) | {"tariff_entity": "select.daily_energy"}
+    )
+    await hass.async_block_till_done()
+    await _at(hass, freezer, "12:00")
+    await _heating_room(hass, calls)
+    await _switch(hass, ROOM_PAUSE, True)
+    await _set(hass, "select.daily_energy", "unavailable")
+    assert _state(hass, ROOM_PAUSE) == "on"
+    await _set(hass, "select.daily_energy", "peak")
+    assert _state(hass, ROOM_PAUSE) == "off"
+
+
+async def test_boost_ends_pause_and_pause_ends_boost(hass, entry, calls) -> None:
+    """Warm-up lifts a pause; pausing cancels a warm-up."""
+    await _paused_warm_room(hass, calls)
+    await _switch(hass, "switch.heatkeeper_room_boost", True)
+    assert _state(hass, ROOM_PAUSE) == "off"
+    assert _targets(calls, "on") == ["input_boolean.h1"]
+    assert _attrs(hass)["active_target"] == "boost_target"
+    await _set(hass, "input_boolean.h1", "on")
+    await _switch(hass, ROOM_PAUSE, True)
+    assert _state(hass, "switch.heatkeeper_room_boost") == "off"
+    assert _state(hass, ROOM_STATUS) == "paused"
+
+
+async def test_switching_plug_on_ends_pause(hass, entry, calls) -> None:
+    """Someone turning the plug on during a pause wants heat."""
+    await _paused_warm_room(hass, calls)
+    calls["off"].clear()
+    await _set(hass, "input_boolean.h1", "on")
+    assert _state(hass, ROOM_PAUSE) == "off"
+    assert _targets(calls, "off") == []
+
+
+async def test_pause_switch_resumes_manual_off(hass, entry, calls) -> None:
+    """A plug switched off by hand shows as paused until resumed."""
+    await _heating_room(hass, calls)
+    await _set(hass, "input_boolean.h1", "off")
+    assert _state(hass, ROOM_PAUSE) == "on"
+    assert _attrs(hass)["pause"] == "manual"
+    assert _attrs(hass)["pause_until"] is None
+    await _switch(hass, ROOM_PAUSE, False)
+    assert _targets(calls, "on") == ["input_boolean.h1"]
+
+
+async def test_pause_survives_reload(hass, entry, calls) -> None:
+    """The pause and its reason are persisted."""
+    await _paused_warm_room(hass, calls)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _attrs(hass)["pause"] == "warm"
+    assert _targets(calls, "on") == []
+
+
+async def test_pause_does_nothing_in_mode_off(hass, entry, calls) -> None:
+    """There is nothing to pause, and no pause waits for the next mode."""
+    await _switch(hass, ROOM_PAUSE, True)
+    assert _state(hass, ROOM_PAUSE) == "off"
+
+
+async def test_mode_change_ends_pause(hass, entry, calls) -> None:
+    """Picking a mode starts from a clean state."""
+    await _paused_warm_room(hass, calls)
+    await _select(hass, "tariff")
+    assert _state(hass, ROOM_PAUSE) == "off"
+
+
+async def test_earlier_manual_off_survives_outage(hass, entry, calls, freezer) -> None:
+    """Switched off long before the outage: still off after it, even if the plug wakes up on."""
+    await _tick(hass, freezer, minutes=5)
+    await _heating_room(hass, calls)
+    await _set(hass, "input_boolean.h1", "off")
+    await _tick(hass, freezer, minutes=10)
+    await _set(hass, "binary_sensor.grid", "off")
+    await _set(hass, "input_boolean.h1", "unavailable")
+    await _tick(hass, freezer, minutes=10)
+    await _set(hass, "binary_sensor.grid", "on")
+    await _set(hass, "input_boolean.h1", "on")
+    assert _targets(calls, "off") == ["input_boolean.h1"]
+    await _set(hass, "input_boolean.h1", "off")
+    await _tick(hass, freezer, minutes=10)
+    assert _state(hass, ROOM_STATUS) == "manual_off"
+    assert _targets(calls, "on") == []
+
+
+async def test_pause_survives_plug_waking_up_on_after_outage(
+    hass, entry, calls, freezer
+) -> None:
+    """A plug switching itself on when power returns does not end a pause."""
+    await _tick(hass, freezer, minutes=5)
+    await _paused_warm_room(hass, calls)
+    calls["off"].clear()
+    await _set(hass, "binary_sensor.grid", "off")
+    await _tick(hass, freezer, minutes=3)
+    await _set(hass, "binary_sensor.grid", "on")
+    await _set(hass, "input_boolean.h1", "on")
+    assert _state(hass, ROOM_PAUSE) == "on"
+    assert _targets(calls, "off") == ["input_boolean.h1"]
+
+
+async def test_plug_off_during_outage_is_no_pause(hass, entry, calls, freezer) -> None:
+    """Switching off a plug that runs from a power station is not remembered."""
+    await _tick(hass, freezer, minutes=5)
+    await _heating_room(hass, calls)
+    await _set(hass, "binary_sensor.grid", "off")
+    await _tick(hass, freezer, minutes=5)
+    await _set(hass, "input_boolean.h1", "off")
+    assert _state(hass, ROOM_PAUSE) == "off"
+
+
+async def test_card_attributes(hass, entry, calls, freezer) -> None:
+    """The cards get everything they need from the status sensors."""
+    await _at(hass, freezer, "12:00")
+    await _select(hass, "tariff")
+    main = _attrs(hass, "sensor.heatkeeper_status")
+    assert main["zones"] == [ROOM_STATUS, KITCHEN_STATUS]
+    assert main["mode"] == "tariff"
+    assert main["mode_entity"] == "select.heatkeeper_mode"
+    assert main["heater_limit"] is None
+    await _limit(hass, 1)
+    assert _attrs(hass, "sensor.heatkeeper_status")["heater_limit"] == 1
+    room = _attrs(hass)
+    assert room["active_target"] == "day_home_target"
+    assert room["target_entities"]["night_target"] == "number.heatkeeper_room_night_target"
+    assert room["pause_entity"] == ROOM_PAUSE
+    assert _attrs(hass, KITCHEN_STATUS)["own_presence"] is False
+
+
+async def test_power_sensor_found_on_plug_device(hass, entry) -> None:
+    """Without a configured power sensor the plug's own one is used."""
+    plug = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("test", "plug")}
+    )
+    registry = er.async_get(hass)
+    for domain, uid, device_class in (
+        ("input_boolean", "h1", None),
+        ("sensor", "plug_power", "power"),
+        ("sensor", "plug_energy", "energy"),
+    ):
+        registry.async_get_or_create(
+            domain, "test", uid, suggested_object_id=uid, device_id=plug.id,
+            original_device_class=device_class,
+        )
+    assert _find_power_sensor(hass, "input_boolean.test_h1") is None
+    heater = registry.async_get_entity_id("input_boolean", "test", "h1")
+    power = registry.async_get_entity_id("sensor", "test", "plug_power")
+    assert _find_power_sensor(hass, heater) == power
